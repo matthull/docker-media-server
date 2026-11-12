@@ -202,6 +202,42 @@ services:
       - sofa-squad
     volumes:
       - ${CONFIG_ROOT}/config/prowlarr:/config
+  # https://www.audiobookshelf.org/docs
+  #
+  # Audiobook and podcast server -- the audiobook counterpart to Jellyfin, with
+  # per-user listening progress synced across devices. Opt-in: it sits behind
+  # the `audiobooks` profile, so enable it with COMPOSE_PROFILES=audiobooks in
+  # .env. See docs/audiobookshelf.md.
+  #
+  # Runs as ${PUID}:${PGID} so files it writes match the rest of the library.
+  # Create the four host directories before first start, or Docker creates
+  # them root-owned and the server cannot write its config.
+  audiobookshelf:
+    container_name: audiobookshelf
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:80/healthcheck || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    mem_limit: 1g
+    stop_grace_period: 30s
+    image: ghcr.io/advplyr/audiobookshelf:2.36.0@sha256:180acad33d69c99ed208676465d8edcb268fa46967735579a7810859885b1a8e
+    restart: unless-stopped
+    profiles:
+      - audiobooks
+    user: ${PUID}:${PGID}
+    environment:
+      - TZ=${TZ}
+    ports:
+      - 13378:80
+    networks:
+      - sofa-squad
+    volumes:
+      - ${CONFIG_ROOT}/config/audiobookshelf/config:/config
+      - ${CONFIG_ROOT}/config/audiobookshelf/metadata:/metadata
+      - ${MEDIA_ROOT}/audiobooks:/audiobooks
+      - ${MEDIA_ROOT}/podcasts:/podcasts
   # https://github.com/louislam/uptime-kuma
   #
   # Watches the things in this setup that fail *silently*: Jellyfin (which runs

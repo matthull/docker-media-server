@@ -26,6 +26,7 @@ graph LR
 | [Bazarr](https://wiki.bazarr.media/) | 6767 | Automatic subtitles | [Guide](docs/bazarr.md) |
 | [Prowlarr](https://wiki.servarr.com/prowlarr) | 9696 | Indexer management | [Guide](docs/prowlarr.md) |
 | [Recyclarr](https://recyclarr.dev/) | — | TRaSH quality profile sync | [Guide](docs/recyclarr.md) |
+| [Audiobookshelf](https://www.audiobookshelf.org/) | 13378 | Audiobooks and podcasts, opt-in | [Guide](docs/audiobookshelf.md) |
 | [Uptime Kuma](https://github.com/louislam/uptime-kuma) | 3001 | Monitoring and alerting | [Guide](docs/uptime-kuma.md) |
 | [Tailscale](https://tailscale.com/kb/1282/docker) | — | VPN for remote access | [Guide](docs/tailscale.md) |
 | [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) | — | Public hostnames, opt-in | [Guide](docs/cloudflared.md) |
