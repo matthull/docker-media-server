@@ -147,11 +147,17 @@ def container(service, status="running", health=None, exit_code=0, oneoff=False,
 
 
 COMPOSE_CONFIG = json.dumps({"name": "proj", "services": {"sonarr": {}, "radarr": {}}})
+# `ss -Hulne 'sport = :7359'` on a host where Jellyfin owns its discovery port, as it printed live.
+JELLYFIN_SOCKET = ("UNCONN 0      0      0.0.0.0:7359 0.0.0.0:* uid:900 ino:32100 sk:20aa "
+                   "cgroup:/system.slice/jellyfin.service <->\n")
 
 
 def docker(*containers):
-    """A fake `run` for a daemon that has these containers in the Compose project."""
-    def run(argv):
+    """A fake `run` for a daemon that has these containers in the Compose project. The host's
+    discovery port belongs to Jellyfin."""
+    def run(argv, **kwargs):
+        if argv[0] == "ss":
+            return JELLYFIN_SOCKET
         if argv[1] == "compose":
             return COMPOSE_CONFIG
         if argv[1] == "ps":
@@ -160,7 +166,9 @@ def docker(*containers):
     return run
 
 
-def docker_down(argv):
+def docker_down(argv, **kwargs):
+    if argv[0] == "ss":
+        return JELLYFIN_SOCKET  # Jellyfin is native: Docker being down says nothing about its port
     if argv[1] == "compose":
         return COMPOSE_CONFIG  # parsing the compose file needs no daemon
     raise RuntimeError("Cannot connect to the Docker daemon at SENTINEL_SECRET")
@@ -637,6 +645,258 @@ class JellyfinTest(unittest.TestCase):
                 self.assertIn("SENTINEL", log.getvalue())  # it went to the journal instead
 
 
+def socket_line(cgroup, address="0.0.0.0:7359"):
+    """One line of `ss -Hulne 'sport = :7359'`, owned by `cgroup` (None: ss printed no cgroup field,
+    as on a cgroup v1 host)."""
+    owner = f" cgroup:{cgroup}" if cgroup else ""
+    return f"UNCONN 0      0      {address} 0.0.0.0:* uid:901 ino:4242 sk:1{owner} <->\n"
+
+
+def discovery_run(answer):
+    """A fake `run` that prints `answer` for ss, or raises it. Records every call on .calls."""
+    def run(argv, **kwargs):
+        run.calls.append((argv, kwargs))
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+    run.calls = []
+    return run
+
+
+DISCOVERY_TAKEN = ("jellyfin: another program holds its discovery port (UDP 7359), so apps can't find "
+                   "the server (see docs/stack-watch.md)")
+DISCOVERY_EMPTY = ("jellyfin: nothing is listening on its discovery port (UDP 7359), so apps can't find "
+                   "the server (see docs/stack-watch.md)")
+DISCOVERY_UNREAD = "jellyfin: can't check its discovery port (details in the journal)"
+
+
+class DiscoveryTest(unittest.TestCase):
+    """Jellyfin's apps find the server by broadcasting to UDP 7359. Jellyfin binds it once at start
+    and never retries, so another server on the host that gets there first keeps it, and every app
+    loses discovery while Jellyfin itself answers /health as Healthy. Nothing else reports it."""
+
+    def test_reads_the_port_with_ss_and_a_short_timeout(self):
+        run = discovery_run(JELLYFIN_SOCKET)
+        self.assertIsNone(sw.discovery_problem(run, "jellyfin.service"))
+        self.assertEqual(run.calls, [(["ss", "-Hulne", "sport = :7359"], {"timeout": sw.DISCOVERY_TIMEOUT})])
+
+    def test_another_unit_holding_the_port_is_a_problem_that_does_not_name_it(self):
+        """The topic is public, and what holds the port on a given host is that host's business: a
+        second media server there may be private. Its name goes to the journal only."""
+        run = discovery_run(socket_line("/system.slice/SENTINEL-server.service"))
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            problem = sw.discovery_problem(run, "jellyfin.service")
+        self.assertEqual(problem, DISCOVERY_TAKEN)
+        self.assertIn("SENTINEL-server.service", log.getvalue())
+
+    def test_nobody_holding_the_port_is_a_problem(self):
+        """What a Jellyfin that lost the race is left with once the winner stops: it never rebinds."""
+        for output in ("", "\n", "  \n"):
+            with self.subTest(output=output):
+                self.assertEqual(sw.discovery_problem(discovery_run(output), "jellyfin.service"),
+                                 DISCOVERY_EMPTY)
+
+    def test_a_foreign_socket_beside_jellyfins_is_still_a_problem(self):
+        """An app's broadcast can reach the other one, which answers as itself or not at all."""
+        output = JELLYFIN_SOCKET + socket_line("/system.slice/other.service", "[::]:7359")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(sw.discovery_problem(discovery_run(output), "jellyfin.service"), DISCOVERY_TAKEN)
+
+    def test_the_owner_is_matched_by_whole_unit_name(self):
+        for cgroup in ("/system.slice/myjellyfin.service", "/system.slice/jellyfin.services",
+                       "/system.slice/jellyfin.service.bak", "/system.slice/docker-jellyfin.service.scope"):
+            with self.subTest(cgroup=cgroup), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(sw.discovery_problem(discovery_run(socket_line(cgroup)), "jellyfin.service"),
+                                 DISCOVERY_TAKEN)
+
+    def test_a_unit_in_a_users_slice_counts_and_so_does_another_unit_name(self):
+        user_unit = "/user.slice/user-1000.slice/user@1000.service/app.slice/jellyfin.service"
+        self.assertIsNone(sw.discovery_problem(discovery_run(socket_line(user_unit)), "jellyfin.service"))
+        self.assertIsNone(sw.discovery_problem(
+            discovery_run(socket_line("/system.slice/jellyfin-server.service")), "jellyfin-server.service"))
+
+    def test_a_socket_whose_owner_cant_be_read_is_unchecked_not_foreign(self):
+        """Without cgroup v2, ss prints no owner. That says nothing about who has the port."""
+        for output in (socket_line(None), JELLYFIN_SOCKET + socket_line(None, "[::]:7359")):
+            with self.subTest(output=output), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(sw.discovery_problem(discovery_run(output), "jellyfin.service"),
+                                 DISCOVERY_UNREAD)
+                self.assertIn("cgroup", log.getvalue())
+
+    def test_a_failed_read_carries_no_command_output(self):
+        failures = [RuntimeError("SENTINEL_SECRET"), subprocess.TimeoutExpired(["ss", "SENTINEL_SECRET"], 5),
+                    FileNotFoundError(2, "SENTINEL_SECRET"),
+                    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "SENTINEL_SECRET")]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    problem = sw.discovery_problem(discovery_run(failure), "jellyfin.service")
+                self.assertEqual(problem, DISCOVERY_UNREAD)
+                self.assertIn("SENTINEL", log.getvalue())
+
+    def gathered(self, cfg, run, health="Healthy"):
+        cfg = {"STACK_DIR": "/stack", "DISK_FREE_MIN": "off"} | cfg
+        with contextlib.redirect_stderr(io.StringIO()):
+            return sw.gather_problems(make_watch(cfg, FakeHttp({"/health": health}), run))
+
+    def stack_and_port(self, port_answer):
+        stack = docker(container("sonarr"), container("radarr"))
+
+        def run(argv, **kwargs):
+            run.calls.append(argv)
+            if argv[0] == "ss":
+                return discovery_run(port_answer)(argv, **kwargs)
+            return stack(argv)
+        run.calls = []
+        return run
+
+    def ss_calls(self, run):
+        return [argv for argv in run.calls if argv[0] == "ss"]
+
+    def test_on_by_default_for_the_default_jellyfin(self):
+        for cfg in ({}, {"JELLYFIN_URL": "", "JELLYFIN_DISCOVERY": ""}, {"JELLYFIN_DISCOVERY": "  "}):
+            with self.subTest(cfg=cfg):
+                run = self.stack_and_port(socket_line("/system.slice/other-media.service"))
+                self.assertEqual(self.gathered(cfg, run), {"jellyfin:discovery": DISCOVERY_TAKEN})
+
+    def test_the_configured_unit_is_the_one_expected(self):
+        run = self.stack_and_port(socket_line("/system.slice/jellyfin-server.service"))
+        self.assertEqual(self.gathered({"JELLYFIN_DISCOVERY": "jellyfin-server.service"}, run), {})
+        self.assertEqual(self.gathered({}, run), {"jellyfin:discovery": DISCOVERY_TAKEN})
+
+    def test_off_means_off(self):
+        for cfg in ({"JELLYFIN_DISCOVERY": "off"}, {"JELLYFIN_DISCOVERY": " OFF "}, {"JELLYFIN_URL": "off"},
+                    {"JELLYFIN_URL": "Off", "JELLYFIN_DISCOVERY": "jellyfin.service"}):
+            with self.subTest(cfg=cfg):
+                run = self.stack_and_port("")
+                self.assertEqual(self.gathered(cfg, run), {})
+                self.assertEqual(self.ss_calls(run), [])
+
+    def test_a_jellyfin_that_is_not_answering_is_reported_once_not_twice(self):
+        """A stopped Jellyfin has no discovery socket either, and is already the problem."""
+        run = self.stack_and_port("")
+        self.assertEqual(list(self.gathered({}, run, health=ConnectionRefusedError(111, "refused"))), ["jellyfin"])
+        self.assertEqual(self.ss_calls(run), [])
+        self.assertEqual(list(self.gathered({}, run, health="Degraded")), ["jellyfin"])
+        self.assertEqual(self.ss_calls(run), [])
+
+    def test_a_setting_that_is_not_a_unit_name_is_rejected_not_alerted_on(self):
+        """"jellyfin" would never match a cgroup, so it would be a standing false alert, forever."""
+        for value in ("jellyfin", "jellyfin service", "/system.slice/jellyfin.service", "jelly fin.service"):
+            with self.subTest(value=value), self.assertRaises(sw.WatchError) as raised:
+                self.gathered({"JELLYFIN_DISCOVERY": value}, self.stack_and_port(JELLYFIN_SOCKET))
+            self.assertEqual(str(raised.exception),
+                             "JELLYFIN_DISCOVERY must be a systemd unit like jellyfin.service, or off")
+
+    def test_a_jellyfin_elsewhere_is_not_asked_about_unless_a_unit_is_named(self):
+        """Another host, or Windows with the stack in WSL: no socket here, so the default would be a
+        standing "nothing is listening" nothing on this host can clear."""
+        for url in ("http://192.168.1.5:8096", "http://media.lan:8096", "https://jf.example"):
+            with self.subTest(url=url):
+                run = self.stack_and_port("")
+                self.assertEqual(self.gathered({"JELLYFIN_URL": url}, run), {})
+                self.assertEqual(self.ss_calls(run), [])
+                self.assertEqual(self.gathered({"JELLYFIN_URL": url, "JELLYFIN_DISCOVERY": "jellyfin.service"}, run),
+                                 {"jellyfin:discovery": DISCOVERY_EMPTY})
+        for url in ("http://localhost:8096", "http://127.0.0.1:8096", "http://[::1]:8096", "http://LOCALHOST:8096"):
+            with self.subTest(url=url):
+                self.assertEqual(self.gathered({"JELLYFIN_URL": url}, self.stack_and_port("")),
+                                 {"jellyfin:discovery": DISCOVERY_EMPTY})
+
+    def test_a_template_unit_is_a_valid_setting(self):
+        run = self.stack_and_port(socket_line("/system.slice/system-jellyfin.slice/jellyfin@main.service"))
+        self.assertEqual(self.gathered({"JELLYFIN_DISCOVERY": "jellyfin@main.service"}, run), {})
+
+    def test_checked_while_docker_is_down(self):
+        """Jellyfin is native: Docker being down says nothing about its port."""
+        def run(argv, **kwargs):
+            if argv[0] == "ss":
+                return socket_line("/system.slice/other-media.service")
+            return docker_down(argv)
+        problems = self.gathered({}, run)
+        self.assertEqual(problems.get("jellyfin:discovery"), DISCOVERY_TAKEN)
+        self.assertIn("docker", problems)
+
+
+class DiscoveryRunCheckTest(unittest.TestCase):
+    def check(self, state, run, at, health="Healthy"):
+        http = FakeHttp({"/health": health})
+        cfg = {"STACK_DIR": "/stack", "JELLYFIN_URL": "http://localhost:8096", "HEARTBEAT_GRACE": "off",
+               "DISK_FREE_MIN": "off"}
+        with contextlib.redirect_stderr(io.StringIO()):
+            sw.run_check(make_watch(cfg, http, run, NOW + at), state)
+        return [(m["title"], m["message"]) for m in http.published()]
+
+    def port(self, answer):
+        stack = docker(container("sonarr"), container("radarr"))
+
+        def run(argv, **kwargs):
+            if argv[0] == "ss":
+                return discovery_run(answer)(argv, **kwargs)
+            return stack(argv)
+        return run
+
+    def test_alerts_on_the_second_run_and_clears_after_two_good_ones(self):
+        taken, fine = self.port(socket_line("/system.slice/other-media.service")), self.port(JELLYFIN_SOCKET)
+        state, sent = {}, []
+        for minutes, run in ((0, taken), (15, taken), (30, fine), (45, fine), (120, fine)):
+            sent += [(minutes, *m) for m in self.check(state, run, minutes * MIN)]
+        self.assertEqual(sent, [
+            (15, "Media stack on h: 1 problem", f"• {DISCOVERY_TAKEN}"),
+            (120, "Media stack on h: all clear", f"Everything that was down is back up.\n\nCleared:\n• {DISCOVERY_TAKEN}"),
+        ])
+        self.assertNotIn("other-media", json.dumps(sent))
+
+    def test_a_failed_read_does_not_reword_a_standing_alert(self):
+        """One ss timeout during a standing alert used to send "can't check" and then the alert again,
+        both High and inside the hour."""
+        taken = self.port(socket_line("/system.slice/other-media.service"))
+        empty, fine = self.port(""), self.port(JELLYFIN_SOCKET)
+        timeout = self.port(subprocess.TimeoutExpired(["ss"], 5))
+        state, sent = {}, []
+        for minutes, run in ((0, taken), (15, taken), (30, timeout), (45, taken), (60, timeout)):
+            sent += [(minutes, *m) for m in self.check(state, run, minutes * MIN)]
+        self.assertEqual(sent, [(15, "Media stack on h: 1 problem", f"• {DISCOVERY_TAKEN}")])
+        self.assertEqual(state["tracked"]["jellyfin:discovery"]["absent"], 0)  # still a sighting
+        # The other program stopping is not held: it changes what to do.
+        sent = [(minutes, *m) for minutes in (75,) for m in self.check(state, empty, minutes * MIN)]
+        self.assertEqual(sent, [(75, "Media stack on h: 1 problem", f"• {DISCOVERY_EMPTY}")])
+        # Recovery is read, never inferred from failed reads.
+        for minutes in (90, 105):
+            self.check(state, timeout, minutes * MIN)
+        self.assertIn("jellyfin:discovery", state["tracked"])
+        self.assertEqual(self.check(state, fine, 150 * MIN), [])
+        self.assertEqual(self.check(state, fine, 165 * MIN)[-1][0], "Media stack on h: all clear")
+
+    def test_a_failed_read_before_any_alert_says_what_it_is(self):
+        taken = self.port(socket_line("/system.slice/other-media.service"))
+        timeout = self.port(subprocess.TimeoutExpired(["ss"], 5))
+        state = {}
+        self.check(state, taken, 0 * MIN)
+        self.assertEqual(self.check(state, timeout, 15 * MIN),
+                         [("Media stack on h: 1 problem", f"• {DISCOVERY_UNREAD}")])
+
+    def test_a_jellyfin_down_is_not_evidence_the_port_came_back(self):
+        """Jellyfin stopping removes the question, not the answer: whatever holds the port still does,
+        and a restarted Jellyfin may well lose it again. Recovery has to be read off the port."""
+        taken, fine = self.port(socket_line("/system.slice/other-media.service")), self.port(JELLYFIN_SOCKET)
+        refused = urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+        state = {}
+        for minutes in (0, 15):
+            self.check(state, taken, minutes * MIN)
+        self.assertTrue(state["tracked"]["jellyfin:discovery"]["alerted"])
+        for minutes in (30, 45, 60, 75, 150):
+            self.check(state, taken, minutes * MIN, health=refused)
+            self.assertEqual(state["tracked"]["jellyfin:discovery"]["description"], DISCOVERY_TAKEN)
+            self.assertEqual(state["tracked"]["jellyfin:discovery"]["absent"], 0)
+        sent = []
+        for minutes in (240, 255, 330):
+            sent += self.check(state, fine, minutes * MIN)
+        self.assertEqual(sent[-1], ("Media stack on h: all clear", "Everything that was down is back up.\n\n"
+                                    f"Cleared:\n• {DISCOVERY_TAKEN}\n"
+                                    "• jellyfin: not answering (details in the journal)"))
+
+
 # Lines as they appear in Seerr v3.4.1's /app/dist/lib/downloadtracker.js, before and after
 # images/seerr/patch-downloadtracker.sh deletes the write.
 PATCHED_TRACKER = """\
@@ -656,6 +916,8 @@ def seerr_stack(*containers, tracker=PATCHED_TRACKER, config=SEERR_COMPOSE_CONFI
     with its keyword arguments, on .calls."""
     def run(argv, **kwargs):
         run.calls.append((argv, kwargs))
+        if argv[0] == "ss":
+            return JELLYFIN_SOCKET
         if argv[1] == "compose":
             return config
         if argv[1] == "ps":
@@ -2447,7 +2709,8 @@ class RunTimeBudgetTest(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.env = {"STACK_DIR": self.tmp.name, "STATE_DIR": self.tmp.name, "CONFIG_ROOT": self.tmp.name,
                     "NTFY_TOPIC": "t", "NTFY_SERVER": "https://ntfy.test", "WATCH_HOSTNAME": "h",
-                    "JELLYFIN_URL": "http://jf", "MEDIA_ROOT": "/lib", "SABNZBD_TEMP": "/dl"}
+                    # Local, so the discovery check (on only for a Jellyfin on this machine) is charged.
+                    "JELLYFIN_URL": "http://localhost:8096", "MEDIA_ROOT": "/lib", "SABNZBD_TEMP": "/dl"}
         for name in ("radarr", "sonarr"):
             conf = self.dir / "config" / name
             conf.mkdir(parents=True)

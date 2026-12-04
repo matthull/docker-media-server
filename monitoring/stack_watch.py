@@ -2,8 +2,8 @@
 """Stack watch: the alerts this stack's services cannot send about themselves.
 
   check    Every CHECK_INTERVAL. Alerts when a Compose service is stopped or unhealthy, Seerr
-           is running without its download-tracker patch, Jellyfin stops answering, the drive
-           the library and downloads live on is running out of room, or Docker itself is down. Also keeps an ntfy dead man's switch scheduled that fires if
+           is running without its download-tracker patch, Jellyfin stops answering or loses
+           its discovery port to another program, the drive the library and downloads live on is running out of room, or Docker itself is down. Also keeps an ntfy dead man's switch scheduled that fires if
            this host stops checking in (asleep, powered off, offline).
   stalled  Daily. Alerts on monitored items Sonarr/Radarr still have no file for after
            STALL_DAYS. Nothing else reports this: a request can be accepted and then wait
@@ -738,6 +738,71 @@ def jellyfin_problem(url: str, http: Http) -> str | None:
     return "jellyfin: unexpected answer from /health"  # not Jellyfin's words, so not forwarded
 
 
+# Jellyfin's apps find a server by broadcasting to this UDP port. Jellyfin binds it once, at start, and
+# never retries (src/Jellyfin.Networking/AutoDiscoveryHost.cs logs "Unable to bind" and returns), so
+# a second media server on the host that binds first keeps it until it restarts, and Jellyfin goes on
+# answering /health as Healthy throughout. ss shows each socket's cgroup — and so its systemd unit —
+# to an unprivileged user, where -p would need root.
+DISCOVERY = "jellyfin:discovery"
+DISCOVERY_PORT = 7359
+DISCOVERY_UNIT_DEFAULT = "jellyfin.service"  # what Jellyfin's distribution packages install
+DISCOVERY_TIMEOUT = 5
+DISCOVERY_TAKEN = (f"jellyfin: another program holds its discovery port (UDP {DISCOVERY_PORT}), so apps "
+                   "can't find the server (see docs/stack-watch.md)")
+DISCOVERY_EMPTY = (f"jellyfin: nothing is listening on its discovery port (UDP {DISCOVERY_PORT}), so apps "
+                   "can't find the server (see docs/stack-watch.md)")
+DISCOVERY_UNREAD = "jellyfin: can't check its discovery port (details in the journal)"
+
+
+def discovery_unit(cfg: dict) -> str | None:
+    """The systemd unit that should own Jellyfin's discovery port, or None when the check is off.
+
+    Off with JELLYFIN_URL too: a Jellyfin this host doesn't watch is one it can't vouch for. Left
+    blank, it is on only when JELLYFIN_URL is this machine. A Jellyfin elsewhere (another host, or
+    Windows while the stack runs in WSL) has no socket here, so the default would be a standing
+    "nothing is listening" that nothing on this host can clear. Naming a unit turns it on anyway."""
+    url = (cfg.get("JELLYFIN_URL") or "").strip() or "http://localhost:8096"
+    if url.lower() == "off":
+        return None
+    unit = (cfg.get("JELLYFIN_DISCOVERY") or "").strip()
+    if unit.lower() == "off":
+        return None
+    if not unit:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if host != "localhost" and not host.startswith("127.") and host != "::1":
+            return None
+        unit = DISCOVERY_UNIT_DEFAULT
+    # A bare "jellyfin" can never equal a cgroup's last component, so it would be a standing alert
+    # that nothing on the host can clear. The run fails instead, and says so through "is failing".
+    if not re.fullmatch(r"[\w@:.\-]+\.(service|scope)", unit):
+        raise WatchError("JELLYFIN_DISCOVERY must be a systemd unit like jellyfin.service, or off")
+    return unit
+
+
+def discovery_problem(run: Run, unit: str) -> str | None:
+    """Whether every socket on Jellyfin's discovery port belongs to `unit`, and there is one."""
+    try:
+        output = run(["ss", "-Hulne", f"sport = :{DISCOVERY_PORT}"], timeout=DISCOVERY_TIMEOUT)
+    except (*COMMAND_ERRORS, UnicodeDecodeError) as exc:
+        print(f"discovery port check failed: {exc}", file=sys.stderr)
+        return DISCOVERY_UNREAD
+    lines = [line for line in output.splitlines() if line.strip()]
+    if not lines:
+        return DISCOVERY_EMPTY
+    owners = [re.search(r"\bcgroup:(\S+)", line) for line in lines]
+    if not all(owners):
+        print(f"discovery port check: ss printed no cgroup for a socket on UDP {DISCOVERY_PORT}",
+              file=sys.stderr)
+        return DISCOVERY_UNREAD
+    foreign = sorted({owner[1] for owner in owners if owner[1].rsplit("/", 1)[-1] != unit})
+    if foreign:
+        # The journal only: what else runs on a host is the host's business, and the topic is public.
+        print(f"discovery port UDP {DISCOVERY_PORT} is held by {', '.join(foreign)}, not {unit}",
+              file=sys.stderr)
+        return DISCOVERY_TAKEN
+    return None
+
+
 def disk_minimum(cfg: dict) -> int | None:
     """DISK_FREE_MIN in bytes, or None when the disk check is off. Blank means the default, as
     everywhere else; only "off" turns the check off."""
@@ -921,6 +986,12 @@ def gather_problems(watch: Watch, floors: dict | None = None,
         problem = jellyfin_problem(jellyfin_url, watch.http)
         if problem:
             problems["jellyfin"] = problem
+    unit = discovery_unit(watch.cfg)
+    # A Jellyfin that isn't answering has no discovery socket either, and is already the problem.
+    if unit is not None and "jellyfin" not in problems:
+        problem = discovery_problem(watch.run, unit)
+        if problem:
+            problems[DISCOVERY] = problem
     minimum = disk_minimum(watch.cfg)
     if minimum is not None:
         problems |= disk_problems(watch.cfg, minimum, floors if floors is not None else {},
@@ -1150,6 +1221,10 @@ def run_check(watch: Watch, state: dict) -> None:
             # later edit rewrite what this run has already read. Nothing writes a differing value
             # today; this is what keeps that from being a thing to remember.
             tracked[SEERR_PATCH] = dict(previous[SEERR_PATCH])
+        if "jellyfin" in problems and DISCOVERY in previous:
+            # Likewise a Jellyfin that stopped answering removes the question, not the answer: whatever
+            # held the port still does, and Jellyfin coming back does not take it back by itself.
+            tracked[DISCOVERY] = dict(previous[DISCOVERY])
         # State from before the stack record: treat what was alerted then as already shown. Dated
         # now, because when it actually went out is unknowable here and STACK_REPEAT would otherwise
         # re-send every old alert on the first run after an upgrade — but only when there is
@@ -1182,6 +1257,15 @@ def run_check(watch: Watch, state: dict) -> None:
             # wording is held only to protect a message that really did go out. `shown` is seeded
             # from `inherited` just above, so a state file older than the stack record still counts.
             patch["description"] = SEERR_UNPATCHED
+        found = tracked.get(DISCOVERY)
+        shown = (state["stack"].get("shown") or {}).get(DISCOVERY)
+        if found and found["description"] == DISCOVERY_UNREAD and shown in (DISCOVERY_TAKEN, DISCOVERY_EMPTY):
+            # The Seerr pin's reasoning, for the same reason: one ss that timed out during a standing
+            # alert would otherwise go out as "can't check", then as the alert again, both High and both
+            # through the hour's spacing. Held only for a message that really went out, and still a
+            # sighting, so recovery has to be read off the port. TAKEN and EMPTY replacing each other
+            # is not held: that is the other program stopping, which changes what to do.
+            found["description"] = shown
         state["tracked"] = tracked
         # A floor lives exactly as long as its problem, so one run back above a step doesn't reset
         # it but a real all clear does. advance() has already applied the absence damping.

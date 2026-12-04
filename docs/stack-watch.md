@@ -6,6 +6,8 @@ themselves:
 
 - a container that has stopped or turned unhealthy, since it can't send its own alert;
 - Jellyfin not answering, since it runs outside the stack;
+- Jellyfin losing its discovery port (UDP 7359) to another program on the host. Jellyfin still
+  answers, so nothing looks wrong, but apps searching the network for a server stop finding it;
 - the host asleep, powered off or offline, since nothing on it can send anything;
 - a request Sonarr or Radarr accepted and then waits on forever, because no release ever turns up.
   Seerr has no event for this, so it just sits there;
@@ -15,7 +17,7 @@ themselves:
   ([images/seerr](../images/seerr/README.md)). Its healthcheck passes either way, and without the patch
   a requester's progress bar freezes during the very download they are waiting on.
 
-`monitoring/stack_watch.py` covers all six. It sends to the same ntfy topic as everything else.
+`monitoring/stack_watch.py` covers all seven. It sends to the same ntfy topic as everything else.
 It is one standard-library Python script run by two systemd user timers, with no new container and no
 new account.
 
@@ -33,7 +35,8 @@ new account.
 | **Stack watch on *host* started over** | Its state file was unreadable, so it was moved aside | Default |
 
 - **Problems** are a Compose service that is missing, exited, restarting or unhealthy; Jellyfin's
-  `/health` not saying `Healthy`; less than `DISK_FREE_MIN` free where the library or the downloads
+  `/health` not saying `Healthy`; Jellyfin's discovery port held by something else, or by nothing;
+  less than `DISK_FREE_MIN` free where the library or the downloads
   live; Docker not answering; or a Compose file that can't be read. While Docker isn't answering,
   services keep the state they last had rather than being counted as recovered. Only containers
   Compose created count: a `docker run` of an image Compose built carries the project's labels, but
@@ -54,6 +57,38 @@ new account.
   when the Compose project has a `seerr` service that isn't already reported as stopped or unhealthy —
   one problem, not two, for a stopped container — and while that, or Docker being down, stops it being
   asked, it keeps its last state instead of being counted as fixed.
+- **The discovery problem** asks `ss -Hulne 'sport = :7359'` (no root needed; 5s timeout) which
+  systemd unit owns each socket on UDP 7359, the port Jellyfin's apps broadcast to when they search
+  the network for a server. Every socket there has to belong to `JELLYFIN_DISCOVERY`, and there has to
+  be at least one. Otherwise it says
+  `jellyfin: another program holds its discovery port (UDP 7359), so apps can't find the server`, or
+  `jellyfin: nothing is listening on its discovery port …`. The owner is named in the journal, never
+  in the notification: what else runs on a host is that host's business, and the topic is public.
+  It matters because Jellyfin binds the port once, when it starts, and never tries again: its
+  `AutoDiscoveryHost` logs `Unable to bind to 0.0.0.0:7359` and gives up. So another program on the same
+  host that listens on 7359 — another media server, say — and starts first keeps the port until it
+  stops, and Jellyfin goes on answering `/health` as `Healthy`
+  the whole time. Apps that already have the server's address saved should keep working; adding the server on a
+  new device, or an app that finds it fresh each time, does not.
+  **The fix is to restart Jellyfin while the other program is stopped**, because restarting only the
+  other program frees the port and leaves it unclaimed. With systemd units, stop the other one,
+  restart Jellyfin, then start the other one again. `ss -Hulne 'sport = :7359'` shows who has the
+  port, and should show `jellyfin.service` afterwards. To stop it happening again on every boot, make
+  the other program start after Jellyfin has the port, not just after Jellyfin starts: Jellyfin's unit
+  counts as started before Jellyfin binds anything (true of the `Type=simple` unit the distribution
+  packages install), so `After=jellyfin.service` alone does not do it.
+  The check is skipped while Jellyfin isn't answering, since that is already the problem, and it
+  keeps its last state meanwhile: a stopped Jellyfin is not evidence that the port came back.
+  A reading `ss` can't make (no `ss`, or no cgroup v2 so no owner shown) is
+  `jellyfin: can't check its discovery port`. A single failed reading while an alert stands keeps the
+  alert's wording, as the Seerr check does, so a timed-out `ss` costs no extra notifications; the
+  other program stopping (held → nothing listening) is still sent, because it changes what to do.
+  **It is on only for a Jellyfin on this machine**: with `JELLYFIN_DISCOVERY` blank, a `JELLYFIN_URL`
+  that isn't `localhost`, `127.x` or `::1` leaves it off, since a Jellyfin elsewhere (another host,
+  or Windows while the stack runs in WSL) has no socket here to find. Name a unit to turn it on
+  anyway. Set `JELLYFIN_DISCOVERY=off` where Jellyfin is local but not a systemd unit (a container,
+  say), where you have turned discovery off in Jellyfin's networking settings, or where `ss` can't
+  show owners (a standing "can't check"); otherwise each is a standing alert.
 - **The disk problem** reads the filesystems behind `MEDIA_ROOT` and `SABNZBD_TEMP`. Paths that share
   a filesystem are worded as one (`disk: dropped below 50G free for the library and downloads`); paths
   on separate drives get one line each. Leaving `SABNZBD_TEMP` blank does **not** mean the downloads
@@ -199,6 +234,7 @@ checks.
    | `STALL_DAYS` | `3` | Days a wanted title may wait before the digest lists it |
    | `STALL_REMIND_DAYS` | `7` | Days between reminders about the same titles |
    | `JELLYFIN_URL` | `http://localhost:8096` | Jellyfin from this host, or `off` |
+   | `JELLYFIN_DISCOVERY` | `jellyfin.service` if `JELLYFIN_URL` is this machine, else off | The systemd unit that should own UDP 7359, or `off`. Also off when `JELLYFIN_URL` is |
    | `WATCH_HOSTNAME` | the hostname | Name in titles and the heartbeat's sequence ID; see below |
    | `NTFY_SERVER` | `https://ntfy.sh` | A self-hosted ntfy server; use https |
    | `SONARR_URL`, `RADARR_URL` | from `config.xml` | For an *arr that isn't on `localhost` at its configured port and URL base, or `off` if this stack doesn't run it |
@@ -244,6 +280,7 @@ Logs are in `journalctl --user -u 'media-stack-*'`, and state is in `~/.local/st
 outlasts that, and nothing the run decided is saved. Every network request and command a run makes
 has a hard limit:
 - Docker commands: 60 seconds, except the read of Seerr's tracker (5).
+- `ss`, for Jellyfin's discovery port: 5 seconds.
 - Jellyfin: 10 seconds.
 - Each free-space read: 20 seconds.
 - Each ntfy or *arr request: 20 seconds, whether it is still resolving the name or the reply is
@@ -251,7 +288,7 @@ has a hard limit:
 
 `RunTimeBudgetTest` adds these limits up for every state a run can start from and every call it can
 fail at. The longest possible run comes to:
-- a check at 315 seconds;
+- a check at 320 seconds;
 - a stalled run at 120 seconds, plus 20 for every page of an *arr's queue or wanted list beyond the
   first (250 titles a page).
 
@@ -422,6 +459,36 @@ Run these from the repo root, one step at a time.
     the wording is held only for an alert that has already gone out. Getting any `seerr:` patch
     sentence at all also proves the redirect was in place — without it, the removed container would
     be reported as `seerr: no container` and the patch check would never be asked.
+
+11. **Jellyfin's discovery port taken.** Never take the real port from Jellyfin to test this: it
+    would not get it back without a restart. Instead tell the check to expect a unit that doesn't
+    hold it, which the real Jellyfin then fails, twice; then two normal checks for the all clear.
+
+    ```bash
+    JELLYFIN_DISCOVERY=nobody.service HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test
+    JELLYFIN_DISCOVERY=nobody.service HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test
+    HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test
+    HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test
+    ```
+
+    The second check sends `jellyfin: another program holds its discovery port`, and its stderr
+    (the journal, when the timer runs it) names `jellyfin.service` as the holder. For the case where nobody has it, point only the check's
+    `ss` at a port nothing uses, the same way step 10 redirects `docker exec`:
+
+    ```bash
+    cat > /tmp/noport.py <<'EOF'
+    import os, sys
+    sys.path.insert(0, "monitoring")
+    import stack_watch as sw
+    def run(argv, **kw):
+        if argv[0] == "ss":
+            argv = ["ss", "-Hulne", "sport = :47359"]
+        return sw.run_cmd(argv, **kw)
+    sys.exit(sw.main(["check", "--test"], environ=dict(os.environ, HEARTBEAT_GRACE="off"), run=run))
+    EOF
+    python3 /tmp/noport.py   # x2: "jellyfin: nothing is listening on its discovery port"
+    HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test   # x2: "… all clear"
+    ```
 
 The daily re-send is deliberately not forceable this way: `--test` drops the spacing *between*
 different alerts, and giving it a zero re-send interval too would make every repeated `--test` check
