@@ -95,6 +95,9 @@ breaking Seerr or anything else.
 
 ### 2. Sonarr and Radarr: Settings > Connect > + > Emby / Jellyfin
 
+On Jellyfin 12.4, also do the header check in [step 3](#3-check-the-key-yourself-the-test-button-does-not):
+by default 12.4 refuses the header these connectors send, and nothing reports it.
+
 | Field | Value |
 | --- | --- |
 | Name | anything, e.g. `Jellyfin library update` |
@@ -150,7 +153,17 @@ connectors use the same address.
 `X-MediaBrowser-Token` header, which 12.4 rejects with a 401 unless `EnableLegacyAuthorization` is
 `true` in Jellyfin's `system.xml`. Both a fresh 12.4 install and an upgrade to it set it to `false`.
 The check above uses the newer header, so it returns `200` either way. To test the connector's own
-header, run it again with `-H "X-MediaBrowser-Token: $JELLYFIN_API_KEY"`.
+header, run it again with `-H "X-MediaBrowser-Token: $JELLYFIN_API_KEY"`. If that returns `401`, turn
+the setting on (no restart needed). Jellyfin expects the whole configuration back, so this reads it,
+changes the one field and posts it all:
+
+```bash
+docker exec sonarr sh -c '
+  auth="Authorization: MediaBrowser Token=\"$JELLYFIN_API_KEY\""
+  conf=$(curl -fsS -H "$auth" "$JELLYFIN_URL/System/Configuration") &&
+  printf "%s" "$conf" | jq ".EnableLegacyAuthorization = true" |
+    curl -fsS -X POST -H "$auth" -H "Content-Type: application/json" -d @- "$JELLYFIN_URL/System/Configuration"'
+```
 
 ## Deleting from Jellyfin
 
