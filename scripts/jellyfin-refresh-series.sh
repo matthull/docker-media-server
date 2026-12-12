@@ -67,9 +67,12 @@ log() { printf '%s jellyfin-refresh[%s]: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 
 
 # curl wrapper that separates body from status so a 401 can't be mistaken for a 0 count.
 # Prints "<status>\n<body>". Never prints the API key.
+#
+# Not X-Emby-Token: Jellyfin 12.4 answers it with a 401 unless EnableLegacyAuthorization is on, and
+# both a fresh 12.4 install and an upgrade to it turn that off.
 jf_call() {  # method, path-with-query
     curl -sS -X "$1" \
-        -H "X-Emby-Token: $JELLYFIN_API_KEY" \
+        -H "Authorization: MediaBrowser Token=\"$JELLYFIN_API_KEY\"" \
         -H 'Accept: application/json' \
         --max-time 30 \
         -w '\n%{http_code}' \

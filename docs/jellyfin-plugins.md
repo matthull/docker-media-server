@@ -153,16 +153,16 @@ before a plugin loads.
 J=http://JELLYFIN_HOST:8096
 K=$(python3 -c "import json;print(json.load(open('.claude/settings.json'))['services']['jellyfin']['apiKey'])")
 
-curl -s -H "X-Emby-Token: $K" "$J/Plugins" | python3 -c \
+curl -s -H "Authorization: MediaBrowser Token=\"$K\"" "$J/Plugins" | python3 -c \
   "import json,sys;[print(p['Name'],p['Version'],p['Status']) for p in json.load(sys.stdin)]"
 
-curl -s -X POST -H "X-Emby-Token: $K" "$J/Packages/Installed/Chapter%20Segments%20Provider"
+curl -s -X POST -H "Authorization: MediaBrowser Token=\"$K\"" "$J/Packages/Installed/Chapter%20Segments%20Provider"
 ```
 
 Everything the catalog has a 10.11 build for:
 
 ```bash
-curl -s -H "X-Emby-Token: $K" "$J/Packages" | python3 -c "
+curl -s -H "Authorization: MediaBrowser Token=\"$K\"" "$J/Packages" | python3 -c "
 import json,sys
 for p in json.load(sys.stdin):
     ok=[v for v in p.get('versions',[]) if v.get('targetAbi','').startswith('10.11')]

@@ -184,8 +184,8 @@ The `seerr` container mounts `config/jellyseerr`; any `overseerr/` or `jellyseer
 stale leftovers.
 
 **Jellyfin differs**: no `UrlBase`, and its key is created at Dashboard → API Keys and shown *once* —
-there is no way to read it back. The older `X-Emby-Token: {apiKey}` header still works on 10.11 and
-passes through curl more easily. Useful endpoints: `/System/Info`, `/Users`,
+there is no way to read it back. Don't use the older `X-Emby-Token: {apiKey}` header: 12.4 rejects it
+by default (see "Jellyfin 12.4 turns off the older auth headers" below). Useful endpoints: `/System/Info`, `/Users`,
 `/Library/VirtualFolders`, `/Items`. Library settings are written with
 `POST /Library/VirtualFolders/LibraryOptions` — send the **full** `LibraryOptions` object read from
 `/Library/VirtualFolders`, or unsent fields reset to defaults. Verify a key with `GET /Users`; on
@@ -233,6 +233,15 @@ wrong API key. Do not delete the placeholders. See
 [docs/jellyfin-library-updates.md](./docs/jellyfin-library-updates.md). `extra_hosts: host-gateway`
 on sonarr/radarr/seerr in `docker-compose.yml` is what makes `host.docker.internal` resolve on Linux.
 It does nothing when Jellyfin runs somewhere else.
+
+**Jellyfin 12.4 turns off the older auth headers, and Sonarr/Radarr still need them.** With
+`EnableLegacyAuthorization=false`, the state after a fresh 12.4 install or an upgrade to it,
+`X-Emby-Token` and `X-MediaBrowser-Token` get a 401 even with a valid key. Sonarr 4.0.19 and Radarr
+6.3.0 send `X-MediaBrowser-Token` from their Jellyfin connector, so every library update fails while
+the connector's Test button still returns 200. Keep the setting `true` until the arrs stop sending it.
+`scripts/jellyfin-refresh-series.sh` no longer depends on it: it sends
+`Authorization: MediaBrowser Token="…"`, checked against a throwaway 12.4.0 with the setting off. Use
+that header in anything new.
 
 **`_UNPACK_` / `_FAILED_` prefixes match `downloadClientWorkingFolders`**, so Radarr refuses to import
 from those folders — "File is still being unpacked". Rename the folder, then

@@ -449,7 +449,16 @@ class RefreshScriptTest(unittest.TestCase):
         r = self.run_script(self.plan_stranded_then_healed(), env=self.import_env())
         for call in r.calls:
             self.assertNotIn("KEY", call["url"], "the key must never reach a URL (it gets logged)")
-        self.assertTrue(any("X-Emby-Token" in h for c in r.calls for h in c["headers"]))
+
+    def test_every_call_uses_the_authorization_header(self):
+        """Jellyfin 12.4 can turn off X-Emby-Token and X-MediaBrowser-Token
+        (EnableLegacyAuthorization=false), after which every call using them gets a 401."""
+        r = self.run_script(self.plan_stranded_then_healed(), env=self.import_env())
+        self.assertEqual({c["method"] for c in r.calls}, {"GET", "POST"})
+        for call in r.calls:
+            with self.subTest(url=call["url"]):
+                self.assertIn('Authorization: MediaBrowser Token="KEY"', call["headers"])
+                self.assertEqual([h for h in call["headers"] if h.startswith("X-")], [])
 
     def test_api_key_is_never_logged(self):
         r = self.run_script(self.plan_stranded_then_healed(), env=self.import_env())
