@@ -897,6 +897,184 @@ class DiscoveryRunCheckTest(unittest.TestCase):
                                     "• jellyfin: not answering (details in the journal)"))
 
 
+ARR_AUTH_REFUSED = ("jellyfin: refuses the auth header Sonarr and Radarr send, so their library updates fail "
+                    "(see docs/stack-watch.md)")
+ARR_AUTH_BAD_KEY = ("jellyfin: rejects the API key in JELLYFIN_ARR_API_KEY, which Sonarr and Radarr use to "
+                    "update the library (see docs/stack-watch.md)")
+ARR_AUTH_UNREAD = "jellyfin: can't check the auth header Sonarr and Radarr send (details in the journal)"
+ARR_KEY = "SENTINEL_KEY"
+
+
+def http_error(code):
+    return urllib.error.HTTPError("http://SENTINEL_HOST/System/Info", code, "x", {}, None)
+
+
+class AuthHttp(FakeHttp):
+    """A Jellyfin that answers each auth header its own way: `legacy` for X-MediaBrowser-Token and
+    `modern` for Authorization. Either is an exception to raise, or None for a 200. `asked` records
+    the headers of each /System/Info request."""
+
+    def __init__(self, legacy=None, modern=None, health="Healthy"):
+        super().__init__({"/health": health})
+        self.legacy, self.modern, self.asked = legacy, modern, []
+
+    def __call__(self, method, url, headers=None, data=None, timeout=20):
+        if not url.endswith("/System/Info"):
+            return super().__call__(method, url, headers, data, timeout)
+        self.calls.append((method, url, headers, data))
+        self.asked.append(headers)
+        answer = self.legacy if "X-MediaBrowser-Token" in headers else self.modern
+        if answer is not None:
+            raise answer
+        return "{}"
+
+
+def legacy_off():
+    """What Jellyfin 12.4 does with a good key while EnableLegacyAuthorization is false."""
+    return AuthHttp(legacy=http_error(401))
+
+
+class ArrAuthTest(unittest.TestCase):
+    """Sonarr and Radarr's Jellyfin connector sends its key as X-MediaBrowser-Token. Jellyfin 12.4
+    answers that with a 401 while EnableLegacyAuthorization is false, which is how it installs and
+    upgrades, so every library update fails while the connector's Test button returns 200."""
+
+    LEGACY = {"X-MediaBrowser-Token": ARR_KEY}
+    MODERN = {"Authorization": f'MediaBrowser Token="{ARR_KEY}"'}
+
+    def problem(self, http):
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            problem = sw.arr_auth_problem("http://jf/", ARR_KEY, http)
+        self.log = log.getvalue()
+        self.assertNotIn("SENTINEL", problem or "")
+        return problem
+
+    def test_the_connectors_header_being_accepted_is_fine_and_costs_one_request(self):
+        http = AuthHttp()
+        self.assertIsNone(self.problem(http))
+        self.assertEqual(http.calls, [("GET", "http://jf/System/Info", self.LEGACY, None)])
+
+    def test_a_key_good_only_in_the_newer_header_means_the_header_is_refused(self):
+        http = legacy_off()
+        self.assertEqual(self.problem(http), ARR_AUTH_REFUSED)
+        self.assertEqual(http.asked, [self.LEGACY, self.MODERN])
+
+    def test_a_key_refused_in_both_headers_is_the_key(self):
+        self.assertEqual(self.problem(AuthHttp(http_error(401), http_error(401))), ARR_AUTH_BAD_KEY)
+
+    def test_anything_but_a_401_says_nothing_about_the_header_or_the_key(self):
+        failures = [http_error(403), http_error(503), urllib.error.URLError("SENTINEL_HOST"),
+                    TimeoutError("SENTINEL_HOST"), IncompleteRead(b"partial"),
+                    UnicodeEncodeError("latin-1", "\u201c", 0, 1, "ordinal not in range")]
+        for failure in failures:
+            for http in (AuthHttp(legacy=failure), AuthHttp(http_error(401), failure)):
+                with self.subTest(failure=repr(failure), asked=http.legacy is failure):
+                    self.assertEqual(self.problem(http), ARR_AUTH_UNREAD)
+                    self.assertIn("auth header check", self.log)
+                    self.assertNotIn(ARR_KEY, self.log)
+
+    def test_a_slow_jellyfin_is_given_the_same_limit_as_its_health_check(self):
+        timeouts = []
+
+        def http(method, url, headers, data, timeout):
+            timeouts.append(timeout)
+            raise http_error(401)
+        self.problem(http)
+        self.assertEqual(timeouts, [sw.JELLYFIN_TIMEOUT] * 2)
+
+    def gathered(self, cfg, http):
+        cfg = {"STACK_DIR": "/stack", "DISK_FREE_MIN": "off"} | cfg
+        run = docker(container("sonarr"), container("radarr"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            return sw.gather_problems(make_watch(cfg, http, run))
+
+    def test_on_whenever_there_is_a_key_wherever_jellyfin_is(self):
+        for cfg in ({}, {"JELLYFIN_URL": ""}, {"JELLYFIN_URL": "http://media.lan:8096"}, {"JELLYFIN_ARR_AUTH": ""}):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(self.gathered({"JELLYFIN_ARR_API_KEY": ARR_KEY} | cfg, legacy_off()),
+                                 {"jellyfin:arr-auth": ARR_AUTH_REFUSED})
+
+    def test_the_key_is_sent_without_stray_spaces(self):
+        http = AuthHttp()
+        self.gathered({"JELLYFIN_ARR_API_KEY": f" {ARR_KEY} "}, http)
+        self.assertEqual(http.asked, [self.LEGACY])
+
+    def test_no_key_is_no_check_not_an_alert(self):
+        """The repo is public, and a stack with no Jellyfin connector has no key to check."""
+        for cfg in ({}, {"JELLYFIN_ARR_API_KEY": ""}, {"JELLYFIN_ARR_API_KEY": "  "}):
+            with self.subTest(cfg=cfg):
+                http = legacy_off()
+                self.assertEqual(self.gathered(cfg, http), {})
+                self.assertEqual(http.asked, [])
+
+    def test_off_means_off(self):
+        for cfg in ({"JELLYFIN_ARR_AUTH": "off"}, {"JELLYFIN_ARR_AUTH": " OFF "}, {"JELLYFIN_URL": "off"},
+                    {"JELLYFIN_URL": "Off"}):
+            with self.subTest(cfg=cfg):
+                http = legacy_off()
+                self.assertEqual(self.gathered({"JELLYFIN_ARR_API_KEY": ARR_KEY} | cfg, http), {})
+                self.assertEqual(http.asked, [])
+
+    def test_a_jellyfin_that_is_not_answering_is_reported_once_not_twice(self):
+        for health in (ConnectionRefusedError(111, "refused"), "Degraded"):
+            with self.subTest(health=health):
+                http = AuthHttp(legacy=http_error(401), health=health)
+                self.assertEqual(list(self.gathered({"JELLYFIN_ARR_API_KEY": ARR_KEY}, http)), ["jellyfin"])
+                self.assertEqual(http.asked, [])
+
+
+class ArrAuthRunCheckTest(unittest.TestCase):
+    def check(self, state, http, minutes):
+        cfg = {"STACK_DIR": "/stack", "HEARTBEAT_GRACE": "off", "DISK_FREE_MIN": "off",
+               "JELLYFIN_ARR_API_KEY": ARR_KEY}
+        run = docker(container("sonarr"), container("radarr"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            sw.run_check(make_watch(cfg, http, run, NOW + minutes * MIN), state)
+        self.assertNotIn("SENTINEL", json.dumps([http.sent, state]))
+        return [(minutes, m["title"], m["message"]) for m in http.published()]
+
+    def test_alerts_on_the_second_run_and_clears_after_two_good_ones(self):
+        state, sent = {}, []
+        for minutes, http in ((0, legacy_off()), (15, legacy_off()), (30, AuthHttp()), (45, AuthHttp()),
+                              (120, AuthHttp())):
+            sent += self.check(state, http, minutes)
+        self.assertEqual(sent, [
+            (15, "Media stack on h: 1 problem", f"• {ARR_AUTH_REFUSED}"),
+            (120, "Media stack on h: all clear",
+             f"Everything that was down is back up.\n\nCleared:\n• {ARR_AUTH_REFUSED}"),
+        ])
+
+    def test_a_failed_check_does_not_reword_a_standing_alert_and_is_not_recovery(self):
+        for standing, text in ((lambda: legacy_off(), ARR_AUTH_REFUSED),
+                               (lambda: AuthHttp(http_error(401), http_error(401)), ARR_AUTH_BAD_KEY)):
+            with self.subTest(text=text):
+                state, sent = {}, []
+                for minutes, http in ((0, standing()), (15, standing()), (30, AuthHttp(TimeoutError("slow"))),
+                                      (45, standing()), (60, AuthHttp(TimeoutError("slow"))),
+                                      (75, AuthHttp(TimeoutError("slow")))):
+                    sent += self.check(state, http, minutes)
+                self.assertEqual(sent, [(15, "Media stack on h: 1 problem", f"• {text}")])
+                self.assertEqual(state["tracked"]["jellyfin:arr-auth"]["absent"], 0)
+
+    def test_the_key_going_bad_during_a_standing_alert_is_sent(self):
+        """It changes what to do: a new key, not a setting."""
+        state = {}
+        for minutes in (0, 15):
+            self.check(state, legacy_off(), minutes)
+        self.assertEqual(self.check(state, AuthHttp(http_error(401), http_error(401)), 30),
+                         [(30, "Media stack on h: 1 problem", f"• {ARR_AUTH_BAD_KEY}")])
+
+    def test_a_jellyfin_down_is_not_evidence_the_header_is_accepted_again(self):
+        refused = urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+        state = {}
+        for minutes in (0, 15):
+            self.check(state, legacy_off(), minutes)
+        for minutes in (30, 45, 60, 75, 150):
+            self.check(state, AuthHttp(health=refused), minutes)
+            self.assertEqual(state["tracked"]["jellyfin:arr-auth"]["description"], ARR_AUTH_REFUSED)
+            self.assertEqual(state["tracked"]["jellyfin:arr-auth"]["absent"], 0)
+
+
 # Lines as they appear in Seerr v3.4.1's /app/dist/lib/downloadtracker.js, before and after
 # images/seerr/patch-downloadtracker.sh deletes the write.
 PATCHED_TRACKER = """\
@@ -2710,7 +2888,9 @@ class RunTimeBudgetTest(unittest.TestCase):
         self.env = {"STACK_DIR": self.tmp.name, "STATE_DIR": self.tmp.name, "CONFIG_ROOT": self.tmp.name,
                     "NTFY_TOPIC": "t", "NTFY_SERVER": "https://ntfy.test", "WATCH_HOSTNAME": "h",
                     # Local, so the discovery check (on only for a Jellyfin on this machine) is charged.
-                    "JELLYFIN_URL": "http://localhost:8096", "MEDIA_ROOT": "/lib", "SABNZBD_TEMP": "/dl"}
+                    "JELLYFIN_URL": "http://localhost:8096", "MEDIA_ROOT": "/lib", "SABNZBD_TEMP": "/dl",
+                    # And with a key, so the connectors' auth header is checked.
+                    "JELLYFIN_ARR_API_KEY": "k"}
         for name in ("radarr", "sonarr"):
             conf = self.dir / "config" / name
             conf.mkdir(parents=True)
@@ -2735,6 +2915,10 @@ class RunTimeBudgetTest(unittest.TestCase):
                 return ""
             if url.endswith("/health"):
                 return "Healthy"
+            if url.endswith("/System/Info"):  # refused in the old header, so the newer one is tried too
+                if "X-MediaBrowser-Token" in headers:
+                    raise urllib.error.HTTPError(url, 401, "x", {}, None)
+                return "{}"
             if "/api/v3/" in url:
                 return json.dumps(paged([movie(), episode()]))
             unexpected.append(url)

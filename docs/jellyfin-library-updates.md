@@ -152,6 +152,7 @@ connectors use the same address.
 **On Jellyfin 12.4 a good key is not enough.** Sonarr 4.0.19 and Radarr 6.3.0 send it in the older
 `X-MediaBrowser-Token` header, which 12.4 rejects with a 401 unless `EnableLegacyAuthorization` is
 `true` in Jellyfin's `system.xml`. Both a fresh 12.4 install and an upgrade to it set it to `false`.
+[Stack watch](stack-watch.md), if installed, alerts when this header stops being accepted.
 The check above uses the newer header, so it returns `200` either way. To test the connector's own
 header, run it again with `-H "X-MediaBrowser-Token: $JELLYFIN_API_KEY"`. If that returns `401`, turn
 the setting on (no restart needed). Jellyfin expects the whole configuration back, so this reads it,

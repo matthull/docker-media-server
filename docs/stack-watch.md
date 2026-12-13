@@ -8,6 +8,8 @@ themselves:
 - Jellyfin not answering, since it runs outside the stack;
 - Jellyfin losing its discovery port (UDP 7359) to another program on the host. Jellyfin still
   answers, so nothing looks wrong, but apps searching the network for a server stop finding it;
+- Jellyfin refusing the auth header Sonarr and Radarr's Jellyfin connector sends. Their library updates
+  all fail while the connector's Test button still passes;
 - the host asleep, powered off or offline, since nothing on it can send anything;
 - a request Sonarr or Radarr accepted and then waits on forever, because no release ever turns up.
   Seerr has no event for this, so it just sits there;
@@ -17,7 +19,7 @@ themselves:
   ([images/seerr](../images/seerr/README.md)). Its healthcheck passes either way, and without the patch
   a requester's progress bar freezes during the very download they are waiting on.
 
-`monitoring/stack_watch.py` covers all seven. It sends to the same ntfy topic as everything else.
+`monitoring/stack_watch.py` covers all eight. It sends to the same ntfy topic as everything else.
 It is one standard-library Python script run by two systemd user timers, with no new container and no
 new account.
 
@@ -36,6 +38,7 @@ new account.
 
 - **Problems** are a Compose service that is missing, exited, restarting or unhealthy; Jellyfin's
   `/health` not saying `Healthy`; Jellyfin's discovery port held by something else, or by nothing;
+  Jellyfin refusing the connectors' auth header or key;
   less than `DISK_FREE_MIN` free where the library or the downloads
   live; Docker not answering; or a Compose file that can't be read. While Docker isn't answering,
   services keep the state they last had rather than being counted as recovered. Only containers
@@ -89,6 +92,23 @@ new account.
   anyway. Set `JELLYFIN_DISCOVERY=off` where Jellyfin is local but not a systemd unit (a container,
   say), where you have turned discovery off in Jellyfin's networking settings, or where `ss` can't
   show owners (a standing "can't check"); otherwise each is a standing alert.
+- **The auth header problem** asks Jellyfin for `/System/Info` with `JELLYFIN_ARR_API_KEY` in the
+  `X-MediaBrowser-Token` header, as Sonarr 4.0.19 and Radarr 6.3.0 send it. If that gets a 401, it tries
+  the same key in the newer `Authorization` header, which tells the two causes apart:
+  - `jellyfin: refuses the auth header Sonarr and Radarr send`: the key is good. On Jellyfin 12.4 this
+    means `EnableLegacyAuthorization` is `false`, which both a fresh install and an upgrade set.
+    [Turn it on](jellyfin-library-updates.md#3-check-the-key-yourself-the-test-button-does-not); no restart is needed.
+  - `jellyfin: rejects the API key in JELLYFIN_ARR_API_KEY`: both headers got a 401, so the key is wrong
+    or was deleted. Make a new one, put it in `.env` and in both connectors, then run
+    `docker compose up -d sonarr`.
+
+  Until it is fixed, new files reach the library only if Jellyfin notices them itself. Any other answer
+  is `jellyfin: can't check the auth header`, with the same two rules as the discovery check: a failed
+  check doesn't reword a standing alert, and the last state is kept while Jellyfin isn't answering.
+  **It is on only when `JELLYFIN_ARR_API_KEY` is set.** It tests the key in `.env`, not the copy pasted
+  into each connector. Set `JELLYFIN_ARR_AUTH=off` if you have a key but mean to keep the older header
+  refused, or have one only for the [refresh script](sonarr.md), which sends the newer header. Turning
+  the check off, or blanking the key, while its alert stands sends an all clear though nothing was fixed.
 - **The disk problem** reads the filesystems behind `MEDIA_ROOT` and `SABNZBD_TEMP`. Paths that share
   a filesystem are worded as one (`disk: dropped below 50G free for the library and downloads`); paths
   on separate drives get one line each. Leaving `SABNZBD_TEMP` blank does **not** mean the downloads
@@ -235,6 +255,8 @@ checks.
    | `STALL_REMIND_DAYS` | `7` | Days between reminders about the same titles |
    | `JELLYFIN_URL` | `http://localhost:8096` | Jellyfin from this host, or `off` |
    | `JELLYFIN_DISCOVERY` | `jellyfin.service` if `JELLYFIN_URL` is this machine, else off | The systemd unit that should own UDP 7359, or `off`. Also off when `JELLYFIN_URL` is |
+   | `JELLYFIN_ARR_API_KEY` | none | The key Sonarr and Radarr's Jellyfin connector uses. Blank means its auth header isn't checked |
+   | `JELLYFIN_ARR_AUTH` | on if there is a key | `off` to not check that header. Also off when `JELLYFIN_URL` is |
    | `WATCH_HOSTNAME` | the hostname | Name in titles and the heartbeat's sequence ID; see below |
    | `NTFY_SERVER` | `https://ntfy.sh` | A self-hosted ntfy server; use https |
    | `SONARR_URL`, `RADARR_URL` | from `config.xml` | For an *arr that isn't on `localhost` at its configured port and URL base, or `off` if this stack doesn't run it |
@@ -249,7 +271,7 @@ checks.
    the largest season plus slack — and it still means that on a larger drive, where the same
    percentage would be tens of titles of false headroom. `G` is 2^30 bytes, as in `df -h`.
 
-   Blank values use the default; only `off` turns a check off. API keys are read from each service's
+   Blank values use the default; only `off` turns a check off. Sonarr and Radarr's own API keys are read from each one's
    `config.xml` under `CONFIG_ROOT` (a relative `CONFIG_ROOT` is taken from the repo root, as Compose
    does). A missing `config.xml` is reported as a failure rather than skipped.
 
@@ -281,14 +303,14 @@ outlasts that, and nothing the run decided is saved. Every network request and c
 has a hard limit:
 - Docker commands: 60 seconds, except the read of Seerr's tracker (5).
 - `ss`, for Jellyfin's discovery port: 5 seconds.
-- Jellyfin: 10 seconds.
+- Each Jellyfin request: 10 seconds.
 - Each free-space read: 20 seconds.
 - Each ntfy or *arr request: 20 seconds, whether it is still resolving the name or the reply is
   still trickling in.
 
 `RunTimeBudgetTest` adds these limits up for every state a run can start from and every call it can
 fail at. The longest possible run comes to:
-- a check at 320 seconds;
+- a check at 340 seconds;
 - a stalled run at 120 seconds, plus 20 for every page of an *arr's queue or wanted list beyond the
   first (250 titles a page).
 
@@ -489,6 +511,24 @@ Run these from the repo root, one step at a time.
     python3 /tmp/noport.py   # x2: "jellyfin: nothing is listening on its discovery port"
     HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test   # x2: "… all clear"
     ```
+
+12. **Jellyfin refusing the connectors' auth header.** Don't turn the setting off on the real Jellyfin:
+    library updates fail while it is. A key that doesn't exist forces the other half of the check,
+    twice, then two normal checks for the all clear. This needs a real key in `.env`: with none, the last
+    two checks never ask Jellyfin, and the all clear they send proves nothing.
+
+    ```bash
+    JELLYFIN_ARR_API_KEY=wrong HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test
+    JELLYFIN_ARR_API_KEY=wrong HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test
+    HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test
+    HEARTBEAT_GRACE=off python3 monitoring/stack_watch.py check --test
+    ```
+
+    The second check sends `jellyfin: rejects the API key in JELLYFIN_ARR_API_KEY`. To see
+    `jellyfin: refuses the auth header` instead, run the same steps with `JELLYFIN_URL` and
+    `JELLYFIN_ARR_API_KEY` pointing at a throwaway `jellyfin/jellyfin:12.4` container, which starts with
+    the setting off. Finish its setup wizard first, because until then it accepts any key, and add
+    `JELLYFIN_DISCOVERY=off`, because a container's port 7359 never belongs to `jellyfin.service`.
 
 The daily re-send is deliberately not forceable this way: `--test` drops the spacing *between*
 different alerts, and giving it a zero re-send interval too would make every repeated `--test` check

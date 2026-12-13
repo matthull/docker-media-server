@@ -47,7 +47,7 @@ backup/
   install-restic-timer.sh           # Daily systemd timer for the above
   .env.example                      # Restic credentials (off-site only)
 monitoring/
-  stack_watch.py                    # ntfy alerts for dead containers, host offline, stalled requests, unpatched Seerr
+  stack_watch.py                    # ntfy alerts for dead containers, host offline, stalled requests, unpatched Seerr, refused arr auth
   test_stack_watch.py               # python3 -m unittest discover -s monitoring
   install-stack-watch.sh            # systemd --user timers for the above; see docs/stack-watch.md
 images/
@@ -239,6 +239,7 @@ It does nothing when Jellyfin runs somewhere else.
 `X-Emby-Token` and `X-MediaBrowser-Token` get a 401 even with a valid key. Sonarr 4.0.19 and Radarr
 6.3.0 send `X-MediaBrowser-Token` from their Jellyfin connector, so every library update fails while
 the connector's Test button still returns 200. Keep the setting `true` until the arrs stop sending it.
+Stack watch alerts if it goes off (key `jellyfin:arr-auth`, only when `JELLYFIN_ARR_API_KEY` is set).
 `scripts/jellyfin-refresh-series.sh` no longer depends on it: it sends
 `Authorization: MediaBrowser Token="…"`, checked against a throwaway 12.4.0 with the setting off. Use
 that header in anything new.

@@ -2,9 +2,11 @@
 """Stack watch: the alerts this stack's services cannot send about themselves.
 
   check    Every CHECK_INTERVAL. Alerts when a Compose service is stopped or unhealthy, Seerr
-           is running without its download-tracker patch, Jellyfin stops answering or loses
-           its discovery port to another program, the drive the library and downloads live on is running out of room, or Docker itself is down. Also keeps an ntfy dead man's switch scheduled that fires if
-           this host stops checking in (asleep, powered off, offline).
+           is running without its download-tracker patch, Jellyfin stops answering, loses its
+           discovery port to another program or refuses the auth header Sonarr and Radarr send,
+           the drive the library and downloads live on is running out of room, or Docker itself is
+           down. Also keeps an ntfy dead man's switch scheduled that fires if this host stops
+           checking in (asleep, powered off, offline).
   stalled  Daily. Alerts on monitored items Sonarr/Radarr still have no file for after
            STALL_DAYS. Nothing else reports this: a request can be accepted and then wait
            forever for a release that never comes.
@@ -12,7 +14,7 @@
            last scheduled "unreachable" alert still goes out.
 
 Standard library only. Settings come from the stack's .env, with the process environment
-taking precedence; API keys are read from each service's config.xml. See docs/stack-watch.md.
+taking precedence; the arrs' API keys are read from their config.xml. See docs/stack-watch.md.
 
 Nothing from an exception message or a command's stderr goes into a notification: anyone who
 knows the topic can read it, and Compose quotes .env values (credentials) in its errors. Those
@@ -715,9 +717,12 @@ def container_problems(services: list[str], containers: list[dict]) -> dict[str,
     return problems
 
 
+JELLYFIN_TIMEOUT = 10
+
+
 def jellyfin_problem(url: str, http: Http) -> str | None:
     try:
-        body = http("GET", url.rstrip("/") + "/health", {}, None, 10).strip()
+        body = http("GET", url.rstrip("/") + "/health", {}, None, JELLYFIN_TIMEOUT).strip()
     except urllib.error.HTTPError as exc:
         return f"jellyfin: health check returned HTTP {exc.code}"
     except (OSError, HTTPException) as exc:  # URLError and timeouts; a truncated reply
@@ -801,6 +806,47 @@ def discovery_problem(run: Run, unit: str) -> str | None:
               file=sys.stderr)
         return DISCOVERY_TAKEN
     return None
+
+
+# Sonarr and Radarr's Jellyfin connector sends its key as X-MediaBrowser-Token. Jellyfin 12.4 answers
+# that with a 401 while EnableLegacyAuthorization is false, as a fresh install or an upgrade leaves it,
+# so no library update gets through. The connector's Test button returns 200 all the same.
+ARR_AUTH = "jellyfin:arr-auth"
+ARR_AUTH_REFUSED = ("jellyfin: refuses the auth header Sonarr and Radarr send, so their library updates fail "
+                    "(see docs/stack-watch.md)")
+ARR_AUTH_BAD_KEY = ("jellyfin: rejects the API key in JELLYFIN_ARR_API_KEY, which Sonarr and Radarr use to "
+                    "update the library (see docs/stack-watch.md)")
+ARR_AUTH_UNREAD = "jellyfin: can't check the auth header Sonarr and Radarr send (details in the journal)"
+
+
+def arr_auth_key(cfg: dict) -> str | None:
+    """The key to check the connectors' auth header with, or None when the check is off.
+
+    No key is no check: a stack without the connector has nothing to break. The off switch is for one
+    that has a key and means to keep the header refused, which would otherwise be a standing alert."""
+    if any((cfg.get(name) or "").strip().lower() == "off" for name in ("JELLYFIN_URL", "JELLYFIN_ARR_AUTH")):
+        return None
+    return (cfg.get("JELLYFIN_ARR_API_KEY") or "").strip() or None
+
+
+def arr_auth_problem(url: str, key: str, http: Http) -> str | None:
+    """Whether Jellyfin accepts `key` the way the arrs send it and, if not, whether the header or the
+    key is at fault: the Authorization header works whatever EnableLegacyAuthorization says."""
+    def accepted(headers: dict) -> bool:
+        try:
+            http("GET", url.rstrip("/") + "/System/Info", headers, None, JELLYFIN_TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+            return False
+        return True
+    try:
+        if accepted({"X-MediaBrowser-Token": key}):
+            return None
+        return ARR_AUTH_REFUSED if accepted({"Authorization": f'MediaBrowser Token="{key}"'}) else ARR_AUTH_BAD_KEY
+    except (OSError, HTTPException, ValueError) as exc:  # ValueError: a key no header can carry
+        print(f"auth header check failed: {exc}", file=sys.stderr)
+        return ARR_AUTH_UNREAD
 
 
 def disk_minimum(cfg: dict) -> int | None:
@@ -992,6 +1038,11 @@ def gather_problems(watch: Watch, floors: dict | None = None,
         problem = discovery_problem(watch.run, unit)
         if problem:
             problems[DISCOVERY] = problem
+    key = arr_auth_key(watch.cfg)
+    if key is not None and "jellyfin" not in problems:
+        problem = arr_auth_problem(jellyfin_url, key, watch.http)
+        if problem:
+            problems[ARR_AUTH] = problem
     minimum = disk_minimum(watch.cfg)
     if minimum is not None:
         problems |= disk_problems(watch.cfg, minimum, floors if floors is not None else {},
@@ -1221,10 +1272,11 @@ def run_check(watch: Watch, state: dict) -> None:
             # later edit rewrite what this run has already read. Nothing writes a differing value
             # today; this is what keeps that from being a thing to remember.
             tracked[SEERR_PATCH] = dict(previous[SEERR_PATCH])
-        if "jellyfin" in problems and DISCOVERY in previous:
+        if "jellyfin" in problems:
             # Likewise a Jellyfin that stopped answering removes the question, not the answer: whatever
-            # held the port still does, and Jellyfin coming back does not take it back by itself.
-            tracked[DISCOVERY] = dict(previous[DISCOVERY])
+            # held the port still does, and Jellyfin coming back does not take it back by itself. Nor
+            # does a restart change which auth headers it accepts.
+            tracked |= {k: dict(previous[k]) for k in (DISCOVERY, ARR_AUTH) if k in previous}
         # State from before the stack record: treat what was alerted then as already shown. Dated
         # now, because when it actually went out is unknowable here and STACK_REPEAT would otherwise
         # re-send every old alert on the first run after an upgrade — but only when there is
@@ -1257,15 +1309,17 @@ def run_check(watch: Watch, state: dict) -> None:
             # wording is held only to protect a message that really did go out. `shown` is seeded
             # from `inherited` just above, so a state file older than the stack record still counts.
             patch["description"] = SEERR_UNPATCHED
-        found = tracked.get(DISCOVERY)
-        shown = (state["stack"].get("shown") or {}).get(DISCOVERY)
-        if found and found["description"] == DISCOVERY_UNREAD and shown in (DISCOVERY_TAKEN, DISCOVERY_EMPTY):
-            # The Seerr pin's reasoning, for the same reason: one ss that timed out during a standing
-            # alert would otherwise go out as "can't check", then as the alert again, both High and both
-            # through the hour's spacing. Held only for a message that really went out, and still a
-            # sighting, so recovery has to be read off the port. TAKEN and EMPTY replacing each other
-            # is not held: that is the other program stopping, which changes what to do.
-            found["description"] = shown
+        for key, unread in ((DISCOVERY, DISCOVERY_UNREAD), (ARR_AUTH, ARR_AUTH_UNREAD)):
+            found = tracked.get(key)
+            shown = (state["stack"].get("shown") or {}).get(key)
+            if found and found["description"] == unread and shown:
+                # The Seerr pin's reasoning, for the same reason: one ss or request that timed out during
+                # a standing alert would otherwise go out as "can't check", then as the alert again, both
+                # High and both through the hour's spacing. Held only for a message that really went out,
+                # and still a sighting, so recovery has to be read, off the port or from Jellyfin. One
+                # real finding replacing another is not held (the other program stopping, the key going
+                # bad as well): that changes what to do.
+                found["description"] = shown
         state["tracked"] = tracked
         # A floor lives exactly as long as its problem, so one run back above a step doesn't reset
         # it but a real all clear does. advance() has already applied the absence damping.
