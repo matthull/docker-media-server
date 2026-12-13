@@ -43,7 +43,7 @@ finishes but left stale on any child created before that moment.
 that arrive in several batches heal themselves within 5–15 minutes, because each import fires the
 Jellyfin connector again and each fire rewrites the children's keys. A season pack imports every
 episode in one batch, so no second fire ever comes. Sonarr prefers season packs, which makes the
-unrecoverable case the common one — about 36 hours, until a full library scan happens to fix it.
+unrecoverable case the common one — it can stay that way for about 36 hours or longer.
 
 **A full library scan is not a reliable repair** — measured here, a stranded series survived two
 consecutive Jellyfin full scans untouched. A metadata `FullRefresh` on the series item fixed the
@@ -126,7 +126,9 @@ import healed it is not known. If it is still empty, repeat the refresh by hand:
 client, open the series' **⋮** menu → **Refresh metadata**, and set the mode to **Search for missing
 metadata**. That sends the same `FullRefresh` the script does. The dialog's default, *Scan for new
 and updated files*, sends `Default`, which does not fix this, and a full library scan is not a
-reliable repair either (see above).
+reliable repair either (see above). What heals and what does not was measured on Jellyfin 10.11; on
+12.4 only the dialog's modes were checked. If a second `FullRefresh` does not help either, this is
+probably not the stale-key case: keep the log lines and look in Jellyfin's own log for that series.
 
 `REFRESH_DELAY`, `REFRESH_TIMEOUT`, `LOOKUP_TIMEOUT` and `REFRESH_DRYRUN=1` (detect and log, change
 nothing) can be set in sonarr's environment to tune or observe it.
