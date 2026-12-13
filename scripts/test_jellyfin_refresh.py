@@ -382,6 +382,15 @@ class RefreshScriptTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "a silent non-heal is the failure mode that matters")
         self.assertIn("STILL STRANDED", r.output)
 
+    def test_non_heal_advises_the_repair_that_works(self):
+        """A full library scan left a stranded series stranded twice; a FullRefresh healed it.
+
+        "Search for missing metadata" is the mode in Jellyfin's dialog that sends a FullRefresh.
+        """
+        r = self.run_script(self.plan_stranded_then_healed(seasons_after=0), env=self.import_env())
+        self.assertIn("Search for missing metadata", r.output)
+        self.assertNotIn("library scan", r.output)
+
     def test_unreadable_seasons_after_refresh_are_not_called_stranded(self):
         """If Jellyfin stops answering after the POST, nobody knows whether it healed."""
         plan = [

@@ -329,8 +329,10 @@ main() {
                 return 1
             fi
             log "'$title' ($item_id): STILL STRANDED ${REFRESH_TIMEOUT}s after a refresh that returned 204." \
-                "Jellyfin accepted the refresh but the season join is still empty - this is not the" \
-                "known stale-key case and needs a look. Repair by hand with a full library scan."
+                "Jellyfin accepted the refresh but the series still shows no seasons. It may only need" \
+                "longer: look at the series page again in a few minutes. If it is still empty, choose" \
+                "Refresh metadata on the series in Jellyfin, with the mode 'Search for missing metadata'" \
+                "(the default mode does not fix this). See docs/sonarr.md."
             return 1
         fi
     done

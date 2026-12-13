@@ -89,7 +89,7 @@ the central question on a stack tuned for direct play.
 | Trakt | 30.0.0.0 | Scrobbles from any client, Fire Stick included, because scrobbling is server-side. |
 | Reports | 18.0.0.0 | Library auditing — gaps, quality, missing metadata. |
 | Transcode Killer | 4.0.0.0 | Kills any transcoding session, forcing direct play or failure. Blunt, but surfaces problem files fast. |
-| Merge Versions | third-party | Merges duplicate 1080p/4K entries into one item with a version picker. Needs `danieladov`'s repo; verify the 10.11 build. |
+| Merge Versions | third-party | Merges duplicate 1080p/4K entries into one item with a version picker. Needs `danieladov`'s repo; verify it has a build for your server. |
 
 ## Not recommended
 
@@ -159,15 +159,21 @@ curl -s -H "Authorization: MediaBrowser Token=\"$K\"" "$J/Plugins" | python3 -c 
 curl -s -X POST -H "Authorization: MediaBrowser Token=\"$K\"" "$J/Packages/Installed/Chapter%20Segments%20Provider"
 ```
 
-Everything the catalog has a 10.11 build for:
+Everything the catalog has a build for in your server's release series (`10.11`, `12`). Jellyfin also
+lists plugins whose newest build targets an older series; those show as `--`:
 
 ```bash
+# 10.11.11 -> 10.11, 12.4.0 -> 12
+S=$(curl -s "$J/System/Info/Public" | python3 -c \
+  "import json,sys;v=json.load(sys.stdin)['Version'].split('.');print('.'.join(v[:2]) if v[0]=='10' else v[0])")
+
 curl -s -H "Authorization: MediaBrowser Token=\"$K\"" "$J/Packages" | python3 -c "
 import json,sys
+s=sys.argv[1]
 for p in json.load(sys.stdin):
-    ok=[v for v in p.get('versions',[]) if v.get('targetAbi','').startswith('10.11')]
-    print(('YES ' if ok else '--  ')+p['name']+' | '+(ok[0]['version'] if ok else 'no 10.11 build'))
-"
+    ok=[v for v in p.get('versions',[]) if v.get('targetAbi','').startswith(s+'.')]
+    print(('YES ' if ok else '--  ')+p['name']+' | '+(ok[0]['version'] if ok else 'no '+s+' build'))
+" "$S"
 ```
 
 ## Summary
@@ -180,7 +186,7 @@ for p in json.load(sys.stdin):
 | TMDb Box Sets | Official | Install |
 | Playback Reporting | Official | Install |
 | Trakt / Reports / Transcode Killer | Official | Optional |
-| Merge Versions | Third-party | Optional, verify 10.11 build |
+| Merge Versions | Third-party | Optional, verify it has a build for your server |
 | Subtitle Extract | Official | **Conditional** — only if `use_embedded_subs: true` |
 | Open Subtitles | Official | Skip — Bazarr owns subtitles |
 | JellyScrub | Third-party | Skip — built into 10.11 |

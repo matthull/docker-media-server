@@ -75,6 +75,8 @@ MUTANTS = [
      '*) log "ignoring event $event"; return 0 ;;', '*) ;;'),
     ("report a non-heal as success",
      'log "\'$title\' ($item_id): STILL STRANDED', 'return 0; log "\'$title\' ($item_id): STILL STRANDED'),
+    ("advise the refresh mode that does not heal",
+     "with the mode 'Search for missing metadata'", "with the mode 'Scan for new and updated files'"),
 ]
 
 

@@ -119,6 +119,15 @@ Only the last row means Jellyfin actually searched its library. Likewise, after 
 **STILL STRANDED** means Jellyfin answered and still shows no seasons, while **could not read the
 season count after the refresh** means nobody knows whether it healed.
 
+After **STILL STRANDED**, look at the series page again in a few minutes before doing anything. The
+script stops checking after `REFRESH_TIMEOUT` (180s), and one series logged this way had its season
+about four minutes later, when the next import checked it. Whether the refresh was just slow or that
+import healed it is not known. If it is still empty, repeat the refresh by hand: in Jellyfin's web
+client, open the series' **⋮** menu → **Refresh metadata**, and set the mode to **Search for missing
+metadata**. That sends the same `FullRefresh` the script does. The dialog's default, *Scan for new
+and updated files*, sends `Default`, which does not fix this, and a full library scan is not a
+reliable repair either (see above).
+
 `REFRESH_DELAY`, `REFRESH_TIMEOUT`, `LOOKUP_TIMEOUT` and `REFRESH_DRYRUN=1` (detect and log, change
 nothing) can be set in sonarr's environment to tune or observe it.
 
